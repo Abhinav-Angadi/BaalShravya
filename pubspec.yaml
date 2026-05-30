@@ -64,7 +64,8 @@ dependencies:
 
   audioplayers: ^6.1.0       # plays tones at specific frequencies
   camera: ^0.11.0+2          # camera feed + video recording
-  just_audio: ^0.9.40        # alternative audio — better for generated tones
+  just_audio: ^0.9.40   
+  image: ^4.1.7    # pixel-level image processing     # alternative audio — better for generated tones
 
 dev_dependencies:
   flutter_test:

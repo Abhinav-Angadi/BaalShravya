@@ -1,15 +1,14 @@
-import 'dart:io';
 import 'dart:async';
 import 'package:camera/camera.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:baalshravya_app/l10n/app_localizations.dart';
 import '../../../core/constants/app_colors.dart';
 import '../domain/boa_model.dart';
 import '../utils/tone_generator.dart';
+import '../utils/motion_detector.dart';
 import 'boa_provider.dart';
 
 class _Stimulus {
@@ -53,9 +52,13 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
     with TickerProviderStateMixin {
   // camera
   CameraController? _cameraController;
-  List<CameraDescription> _cameras = [];
   bool _cameraInitialized = false;
   bool _isRecording = false;
+
+  // motion detector
+  final MotionDetector _motionDetector = MotionDetector();
+  MotionResult? _liveMotionResult; // updates in real time during playback
+  MotionResult? _finalMotionResult; // final result after playback ends
 
   // audio
   final AudioPlayer _audioPlayer = AudioPlayer();
@@ -64,19 +67,20 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
   int _currentIndex = 0;
   final List<StimulusResultModel?> _results =
       List.filled(_stimulusSequence.length, null);
-  String _step = 'ready'; // ready → playing → recording
+
+  // step: ready → playing → result → (next or summary)
+  String _step = 'ready';
+
+  // ANM can override the auto-detected result
   bool? _responseObserved;
   String? _responseType;
+  bool _autoDetected = false; // was this result auto-detected?
 
-  // recorded video paths per stimulus
-  final List<String?> _videoClipPaths =
-      List.filled(_stimulusSequence.length, null);
-
-  // timer for 6 second playback
+  // timer
   Timer? _playTimer;
   int _secondsRemaining = 6;
 
-  // animation for sound wave
+  // animation
   late AnimationController _waveController;
   late Animation<double> _waveAnimation;
 
@@ -99,35 +103,22 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
 
   Future<void> _initCamera() async {
     try {
-      _cameras = await availableCameras();
-      if (_cameras.isEmpty) return;
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) return;
 
-      // prefer front camera to see infant's face
-      // final frontCamera = _cameras.firstWhere(
-      //   (c) => c.lensDirection == CameraLensDirection.front,
-      //   orElse: () => _cameras.first,
-      // );
-
-      // _cameraController = CameraController(
-      //   frontCamera,
-      //   ResolutionPreset.medium,
-      //   enableAudio: true, // record audio with video
-      // );
-
-        final rareCamera = _cameras.firstWhere(
+     final backCamera = cameras.firstWhere(
         (c) => c.lensDirection == CameraLensDirection.back,
-        orElse: () => _cameras.first,
+        orElse: () => cameras.first,
       );
 
-      _cameraController = CameraController(
-        rareCamera,
-        ResolutionPreset.medium,
-        enableAudio: true, // record audio with video
+     _cameraController = CameraController(
+        backCamera, // ← changed from frontCamera
+        ResolutionPreset.low,
+        enableAudio: false,
+        imageFormatGroup: ImageFormatGroup.yuv420,
       );
-
 
       await _cameraController!.initialize();
-
       if (mounted) setState(() => _cameraInitialized = true);
     } catch (e) {
       debugPrint('Camera init error: $e');
@@ -135,26 +126,34 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
   }
 
   Future<void> _startPlaying() async {
+    _motionDetector.reset();
     setState(() {
       _step = 'playing';
       _secondsRemaining = 6;
+      _liveMotionResult = null;
+      _finalMotionResult = null;
     });
 
-    // start video recording for this stimulus
-    await _startRecording();
+    // start processing camera frames for motion
+    _cameraController?.startImageStream((frame) {
+      if (_step != 'playing') return;
+      final result = _motionDetector.processFrame(frame);
+      if (result != null && mounted) {
+        setState(() => _liveMotionResult = result);
+      }
+    });
 
-    // generate and play the tone
+    // play the tone
     final stimulus = _stimulusSequence[_currentIndex];
     final toneBytes = ToneGenerator.generateTone(
       frequencyHz: stimulus.frequencyHz,
       durationSeconds: 6,
     );
-
-    // play tone from bytes
     await _audioPlayer.play(BytesSource(toneBytes));
 
-    // countdown timer — updates UI every second
-    _playTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+    // countdown
+    _playTimer =
+        Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) {
         timer.cancel();
         return;
@@ -167,61 +166,35 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
     });
   }
 
-  Future<void> _startRecording() async {
-    if (_cameraController == null ||
-        !_cameraInitialized ||
-        _isRecording) return;
-    try {
-      await _cameraController!.startVideoRecording();
-      setState(() => _isRecording = true);
-    } catch (e) {
-      debugPrint('Recording start error: $e');
-    }
-  }
-
-  Future<void> _stopRecording() async {
-    if (_cameraController == null || !_isRecording) return;
-    try {
-      final videoFile =
-          await _cameraController!.stopVideoRecording();
-      _videoClipPaths[_currentIndex] = videoFile.path;
-      setState(() => _isRecording = false);
-    } catch (e) {
-      debugPrint('Recording stop error: $e');
-    }
-  }
-
   Future<void> _onPlaybackFinished() async {
     await _audioPlayer.stop();
-    await _stopRecording();
-    if (mounted) {
-      setState(() => _step = 'recording');
-    }
-  }
 
-  void _recordResponse(bool observed) {
+    // stop frame processing
+    try {
+      await _cameraController?.stopImageStream();
+    } catch (_) {}
+
+    // get final motion result
+    final finalResult = _motionDetector.getFinalResult();
+
     setState(() {
-      _responseObserved = observed;
-      if (!observed) _responseType = 'none';
+      _step = 'result';
+      _finalMotionResult = finalResult;
+      // auto-fill based on CV result — ANM can override
+      _responseObserved = finalResult.motionDetected;
+      _responseType = finalResult.responseType;
+      _autoDetected = true;
     });
   }
 
-  void _selectResponseType(String type) {
-    setState(() => _responseType = type);
-  }
-
   void _saveAndNext() {
-    if (_responseObserved == null) return;
-    if (_responseObserved! && _responseType == null) return;
-
     final stimulus = _stimulusSequence[_currentIndex];
 
     _results[_currentIndex] = StimulusResultModel(
       frequencyHz: stimulus.frequencyHz,
       intensityDb: stimulus.intensityDb,
-      responseObserved: _responseObserved!,
+      responseObserved: _responseObserved ?? false,
       responseType: _responseType ?? 'none',
-      videoClipUrl: null, //Replaced _videoClipPaths[_currentIndex] to null for phase 1 since we are not uploading videos yet, will integrate in phase 2 with cloudinary
     );
 
     if (_currentIndex < _stimulusSequence.length - 1) {
@@ -230,6 +203,9 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
         _step = 'ready';
         _responseObserved = null;
         _responseType = null;
+        _autoDetected = false;
+        _liveMotionResult = null;
+        _finalMotionResult = null;
         _secondsRemaining = 6;
       });
     } else {
@@ -240,9 +216,6 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
   Future<void> _submit() async {
     final validResults =
         _results.whereType<StimulusResultModel>().toList();
-
-    // upload video clips to Cloudinary here in Phase 2
-    // for now we just pass the local paths as notes
 
     final success = await ref
         .read(submitBoaProvider.notifier)
@@ -308,8 +281,8 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
             const SizedBox(height: 8),
             Text(
               isRefer
-                  ? 'No response to sound stimuli.\nRefer for clinical diagnosis.'
-                  : 'Infant responded to sound stimuli.',
+                  ? 'No motion detected during stimuli.\nRefer for clinical diagnosis.'
+                  : 'Motion detected — infant responded.',
               textAlign: TextAlign.center,
               style: const TextStyle(
                   fontSize: 13,
@@ -343,6 +316,7 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
     _waveController.dispose();
     _notesController.dispose();
     _audioPlayer.dispose();
+    _cameraController?.stopImageStream().catchError((_) {});
     _cameraController?.dispose();
     super.dispose();
   }
@@ -355,14 +329,13 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
     if (_step == 'summary') {
       return _buildSummaryScreen(l10n, submitState);
     }
-
     return _buildStimulusScreen(l10n);
   }
 
   Widget _buildStimulusScreen(AppLocalizations l10n) {
     final stimulus = _stimulusSequence[_currentIndex];
     final isPlaying = _step == 'playing';
-    final isRecording = _step == 'recording';
+    final isResult = _step == 'result';
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -381,69 +354,25 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
       body: Column(
         children: [
 
-          // camera feed — takes most of the screen
+          // camera feed
           Expanded(
             flex: 3,
             child: Stack(
               children: [
-                // camera preview
                 _cameraInitialized && _cameraController != null
                     ? SizedBox.expand(
-                        child: CameraPreview(_cameraController!),
+                        child:
+                            CameraPreview(_cameraController!),
                       )
                     : Container(
                         color: const Color(0xFF1A1A2E),
                         child: const Center(
-                          child: Column(
-                            mainAxisAlignment:
-                                MainAxisAlignment.center,
-                            children: [
-                              Icon(Icons.videocam_outlined,
-                                  color: Colors.white38, size: 48),
-                              SizedBox(height: 8),
-                              Text(
-                                'Camera initializing...',
-                                style: TextStyle(
-                                    color: Colors.white38,
-                                    fontSize: 13),
-                              ),
-                            ],
-                          ),
+                          child: CircularProgressIndicator(
+                              color: AppColors.primary),
                         ),
                       ),
 
-                // recording indicator — top right
-                if (_isRecording)
-                  Positioned(
-                    top: 16,
-                    right: 16,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 5),
-                      decoration: BoxDecoration(
-                        color: Colors.red.withOpacity(0.8),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.circle,
-                              color: Colors.white, size: 8),
-                          SizedBox(width: 4),
-                          Text(
-                            'REC',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                // stimulus info overlay — top left
+                // stimulus tag
                 Positioned(
                   top: 16,
                   left: 16,
@@ -465,19 +394,102 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                   ),
                 ),
 
-                // playing overlay — sound wave animation
+                // live motion indicator during playback
+                if (isPlaying && _liveMotionResult != null)
+                  Positioned(
+                    top: 16,
+                    right: 16,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: _liveMotionResult!.motionDetected
+                            ? Colors.green.withOpacity(0.85)
+                            : Colors.red.withOpacity(0.85),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _liveMotionResult!.motionDetected
+                                ? Icons.directions_run
+                                : Icons.accessibility_new,
+                            color: Colors.white,
+                            size: 14,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _liveMotionResult!.motionDetected
+                                ? 'Motion'
+                                : 'Still',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                // motion score bar during playback
+                if (isPlaying && _liveMotionResult != null)
+                  Positioned(
+                    bottom: 40,
+                    left: 16,
+                    right: 16,
+                    child: Column(
+                      children: [
+                        Text(
+                          'Motion score: ${(_liveMotionResult!.motionScore * 100).toStringAsFixed(1)}%',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 11,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        ClipRRect(
+                          borderRadius:
+                              BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: (_liveMotionResult!.motionScore *
+                                    5)
+                                .clamp(0.0, 1.0),
+                            backgroundColor:
+                                Colors.white.withOpacity(0.2),
+                            color: _liveMotionResult!
+                                        .motionScore >
+                                    0.15
+                                ? Colors.green
+                                : _liveMotionResult!
+                                            .motionScore >
+                                        0.05
+                                    ? Colors.orange
+                                    : Colors.red,
+                            minHeight: 6,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                // sound wave overlay when playing
                 if (isPlaying)
                   Center(
                     child: AnimatedBuilder(
                       animation: _waveAnimation,
-                      builder: (context, child) => Transform.scale(
+                      builder: (context, child) =>
+                          Transform.scale(
                         scale: _waveAnimation.value,
                         child: Container(
-                          width: 100,
-                          height: 100,
+                          width: 90,
+                          height: 90,
                           decoration: BoxDecoration(
                             color: AppColors.primary
-                                .withOpacity(0.7),
+                                .withOpacity(0.75),
                             shape: BoxShape.circle,
                           ),
                           child: Column(
@@ -486,7 +498,7 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                             children: [
                               const Text('🔊',
                                   style:
-                                      TextStyle(fontSize: 32)),
+                                      TextStyle(fontSize: 30)),
                               Text(
                                 '${_secondsRemaining}s',
                                 style: const TextStyle(
@@ -502,7 +514,39 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                     ),
                   ),
 
-                // progress bar at bottom of camera
+                // result overlay after playback
+                if (isResult && _finalMotionResult != null)
+                  Positioned(
+                    top: 60,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 20, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: _finalMotionResult!
+                                  .motionDetected
+                              ? Colors.green.withOpacity(0.85)
+                              : Colors.red.withOpacity(0.85),
+                          borderRadius:
+                              BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          _finalMotionResult!.motionDetected
+                              ? '✅ Motion Detected — ${_responseTypeLabels[_finalMotionResult!.responseType] ?? ''}'
+                              : '❌ No Motion Detected',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // progress bar
                 Positioned(
                   bottom: 0,
                   left: 0,
@@ -520,309 +564,350 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
             ),
           ),
 
-          // bottom panel — controls
+          // bottom controls panel
           Expanded(
             flex: 2,
             child: Container(
               color: Colors.white,
               padding: const EdgeInsets.all(16),
-              child: Column(
-                children: [
-
-                  // ready state
-                  if (_step == 'ready') ...[
-                    Text(
-                      'Ready to play stimulus ${_currentIndex + 1}',
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Place phone 30cm from infant. Ensure room is quiet.',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: ElevatedButton.icon(
-                        onPressed: _startPlaying,
-                        icon: const Icon(Icons.play_arrow_rounded,
-                            size: 22),
-                        label: Text(
-                          'Play ${stimulus.frequencyHz} Hz Sound',
-                          style: const TextStyle(fontSize: 14),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  // playing state
-                  if (_step == 'playing') ...[
-                    Text(
-                      l10n.playingSound,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.primary,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Watch the infant carefully...',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    // countdown
-                    Row(
-                      mainAxisAlignment:
-                          MainAxisAlignment.center,
-                      children: List.generate(6, (i) {
-                        final filled = i < (6 - _secondsRemaining);
-                        return Container(
-                          width: 32,
-                          height: 8,
-                          margin: const EdgeInsets.symmetric(
-                              horizontal: 2),
-                          decoration: BoxDecoration(
-                            color: filled
-                                ? AppColors.primary
-                                : AppColors.border,
-                            borderRadius:
-                                BorderRadius.circular(4),
-                          ),
-                        );
-                      }),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      '$_secondsRemaining seconds remaining',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                  ],
-
-                  // recording state — response input
-                  if (_step == 'recording') ...[
-                    Text(
-                      l10n.didInfantRespond,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: GestureDetector(
-                            onTap: () => _recordResponse(true),
-                            child: AnimatedContainer(
-                              duration: const Duration(
-                                  milliseconds: 150),
-                              padding: const EdgeInsets.symmetric(
-                                  vertical: 14),
-                              decoration: BoxDecoration(
-                                color: _responseObserved == true
-                                    ? AppColors.pass
-                                    : Colors.white,
-                                borderRadius:
-                                    BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: AppColors.pass,
-                                  width:
-                                      _responseObserved == true
-                                          ? 2
-                                          : 1,
-                                ),
-                              ),
-                              child: Column(
-                                children: [
-                                  const Text('👍',
-                                      style: TextStyle(
-                                          fontSize: 24)),
-                                  Text(
-                                    l10n.yes,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight:
-                                          FontWeight.w700,
-                                      color:
-                                          _responseObserved ==
-                                                  true
-                                              ? Colors.white
-                                              : AppColors.pass,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: GestureDetector(
-                            onTap: () => _recordResponse(false),
-                            child: AnimatedContainer(
-                              duration: const Duration(
-                                  milliseconds: 150),
-                              padding: const EdgeInsets.symmetric(
-                                  vertical: 14),
-                              decoration: BoxDecoration(
-                                color: _responseObserved == false
-                                    ? AppColors.refer
-                                    : Colors.white,
-                                borderRadius:
-                                    BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: AppColors.refer,
-                                  width:
-                                      _responseObserved == false
-                                          ? 2
-                                          : 1,
-                                ),
-                              ),
-                              child: Column(
-                                children: [
-                                  const Text('👎',
-                                      style: TextStyle(
-                                          fontSize: 24)),
-                                  Text(
-                                    l10n.no,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight:
-                                          FontWeight.w700,
-                                      color:
-                                          _responseObserved ==
-                                                  false
-                                              ? Colors.white
-                                              : AppColors.refer,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-
-                    // response type chips
-                    if (_responseObserved == true) ...[
-                      const SizedBox(height: 10),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: _responseTypeLabels.entries
-                              .where((e) => e.key != 'none')
-                              .map((e) => GestureDetector(
-                                    onTap: () =>
-                                        _selectResponseType(
-                                            e.key),
-                                    child: AnimatedContainer(
-                                      duration: const Duration(
-                                          milliseconds: 150),
-                                      margin:
-                                          const EdgeInsets.only(
-                                              right: 8),
-                                      padding:
-                                          const EdgeInsets.symmetric(
-                                              horizontal: 12,
-                                              vertical: 6),
-                                      decoration: BoxDecoration(
-                                        color:
-                                            _responseType == e.key
-                                                ? AppColors.primary
-                                                : Colors.white,
-                                        borderRadius:
-                                            BorderRadius.circular(
-                                                20),
-                                        border: Border.all(
-                                          color:
-                                              _responseType == e.key
-                                                  ? AppColors.primary
-                                                  : AppColors.border,
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize:
-                                            MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            _responseTypeEmojis[
-                                                    e.key] ??
-                                                '',
-                                            style: const TextStyle(
-                                                fontSize: 14),
-                                          ),
-                                          const SizedBox(width: 4),
-                                          Text(
-                                            e.value,
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              color:
-                                                  _responseType ==
-                                                          e.key
-                                                      ? Colors.white
-                                                      : AppColors
-                                                          .textPrimary,
-                                              fontWeight:
-                                                  _responseType ==
-                                                          e.key
-                                                      ? FontWeight.w600
-                                                      : FontWeight
-                                                          .normal,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ))
-                              .toList(),
-                        ),
-                      ),
-                    ],
-
-                    const SizedBox(height: 12),
-
-                    SizedBox(
-                      width: double.infinity,
-                      height: 46,
-                      child: ElevatedButton(
-                        onPressed: (_responseObserved != null &&
-                                (_responseObserved == false ||
-                                    _responseType != null))
-                            ? _saveAndNext
-                            : null,
-                        child: Text(
-                          _currentIndex < _stimulusSequence.length - 1
-                              ? 'Next Stimulus →'
-                              : 'View Summary',
-                          style:
-                              const TextStyle(fontSize: 14),
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+              child: _buildControlPanel(l10n, stimulus),
             ),
           ),
         ],
       ),
     );
+  }
+
+  Widget _buildControlPanel(
+      AppLocalizations l10n, _Stimulus stimulus) {
+    // ready state
+    if (_step == 'ready') {
+      return Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            'Stimulus ${_currentIndex + 1} of ${_stimulusSequence.length}',
+            style: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Place phone 30cm from infant. Ensure room is quiet.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            height: 48,
+            child: ElevatedButton.icon(
+              onPressed: _startPlaying,
+              icon: const Icon(Icons.play_arrow_rounded, size: 22),
+              label: Text(
+                'Play ${stimulus.frequencyHz} Hz',
+                style: const TextStyle(fontSize: 14),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    // playing state
+    if (_step == 'playing') {
+      return Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            '🔊 Playing ${stimulus.frequencyHz} Hz...',
+            style: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: AppColors.primary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'CV model is analyzing infant movement',
+            style: TextStyle(
+              fontSize: 12,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: List.generate(6, (i) {
+              final filled = i < (6 - _secondsRemaining);
+              return AnimatedContainer(
+                duration: const Duration(milliseconds: 300),
+                width: 32,
+                height: 8,
+                margin:
+                    const EdgeInsets.symmetric(horizontal: 2),
+                decoration: BoxDecoration(
+                  color:
+                      filled ? AppColors.primary : AppColors.border,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              );
+            }),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '$_secondsRemaining seconds remaining',
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ],
+      );
+    }
+
+    // result state — show auto-detected result with override option
+    if (_step == 'result' && _finalMotionResult != null) {
+      return SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+
+            // auto-detected result banner
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: _finalMotionResult!.motionDetected
+                    ? AppColors.passSurface
+                    : AppColors.referSurface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: _finalMotionResult!.motionDetected
+                      ? AppColors.pass
+                      : AppColors.refer,
+                ),
+              ),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.smart_toy_outlined,
+                        color: _finalMotionResult!.motionDetected
+                            ? AppColors.pass
+                            : AppColors.refer,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'CV Model Result',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: _finalMotionResult!.motionDetected
+                              ? AppColors.pass
+                              : AppColors.refer,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _finalMotionResult!.motionDetected
+                        ? '✅ ${_responseTypeLabels[_finalMotionResult!.responseType] ?? 'Response'} detected (${(_finalMotionResult!.motionScore * 100).toStringAsFixed(1)}% motion)'
+                        : '❌ No response detected',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 10),
+
+            // ANM override
+            Row(
+              children: [
+                const Icon(Icons.edit_outlined,
+                    size: 14, color: AppColors.textSecondary),
+                const SizedBox(width: 4),
+                const Text(
+                  'Override if incorrect:',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 8),
+
+            // YES/NO override buttons
+            Row(
+              children: [
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () => setState(() {
+                      _responseObserved = true;
+                      _autoDetected = false;
+                      if (_responseType == 'none')
+                        _responseType = null;
+                    }),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      padding:
+                          const EdgeInsets.symmetric(vertical: 10),
+                      decoration: BoxDecoration(
+                        color: _responseObserved == true
+                            ? AppColors.pass
+                            : Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: AppColors.pass,
+                          width:
+                              _responseObserved == true ? 2 : 1,
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          '👍 ${l10n.yes}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: _responseObserved == true
+                                ? Colors.white
+                                : AppColors.pass,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GestureDetector(
+                    onTap: () => setState(() {
+                      _responseObserved = false;
+                      _responseType = 'none';
+                      _autoDetected = false;
+                    }),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      padding:
+                          const EdgeInsets.symmetric(vertical: 10),
+                      decoration: BoxDecoration(
+                        color: _responseObserved == false
+                            ? AppColors.refer
+                            : Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: AppColors.refer,
+                          width:
+                              _responseObserved == false ? 2 : 1,
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          '👎 ${l10n.no}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: _responseObserved == false
+                                ? Colors.white
+                                : AppColors.refer,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            // response type override
+            if (_responseObserved == true) ...[
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: _responseTypeLabels.entries
+                      .where((e) => e.key != 'none')
+                      .map((e) => GestureDetector(
+                            onTap: () => setState(
+                                () => _responseType = e.key),
+                            child: AnimatedContainer(
+                              duration: const Duration(
+                                  milliseconds: 150),
+                              margin: const EdgeInsets.only(
+                                  right: 6),
+                              padding:
+                                  const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _responseType == e.key
+                                    ? AppColors.primary
+                                    : Colors.white,
+                                borderRadius:
+                                    BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: _responseType == e.key
+                                      ? AppColors.primary
+                                      : AppColors.border,
+                                ),
+                              ),
+                              child: Text(
+                                '${_responseTypeEmojis[e.key] ?? ''} ${e.value}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: _responseType == e.key
+                                      ? Colors.white
+                                      : AppColors.textPrimary,
+                                  fontWeight:
+                                      _responseType == e.key
+                                          ? FontWeight.w600
+                                          : FontWeight.normal,
+                                ),
+                              ),
+                            ),
+                          ))
+                      .toList(),
+                ),
+              ),
+            ],
+
+            const SizedBox(height: 10),
+
+            SizedBox(
+              width: double.infinity,
+              height: 44,
+              child: ElevatedButton(
+                onPressed: (_responseObserved != null &&
+                        (_responseObserved == false ||
+                            _responseType != null))
+                    ? _saveAndNext
+                    : null,
+                child: Text(
+                  _currentIndex <
+                          _stimulusSequence.length - 1
+                      ? 'Next Stimulus →'
+                      : 'View Summary',
+                  style: const TextStyle(fontSize: 14),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return const SizedBox.shrink();
   }
 
   Widget _buildSummaryScreen(
@@ -840,7 +925,7 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => setState(() {
             _currentIndex = _stimulusSequence.length - 1;
-            _step = 'recording';
+            _step = 'result';
           }),
         ),
       ),
@@ -881,34 +966,22 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                           : AppColors.refer,
                     ),
                   ),
-                ],
-              ),
-            ),
-
-            const SizedBox(height: 16),
-
-            // video clips info
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: AppColors.primarySurface,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                    color: AppColors.primary.withOpacity(0.2)),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.videocam_outlined,
-                      color: AppColors.primary, size: 18),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '${_videoClipPaths.where((p) => p != null).length} video clip${_videoClipPaths.where((p) => p != null).length == 1 ? '' : 's'} recorded for ML training',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.primary,
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.smart_toy_outlined,
+                          size: 14,
+                          color: AppColors.textSecondary),
+                      const SizedBox(width: 4),
+                      const Text(
+                        'Detected by CV model',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: AppColors.textSecondary,
+                        ),
                       ),
-                    ),
+                    ],
                   ),
                 ],
               ),
@@ -979,10 +1052,9 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                         ],
                       ),
                     ),
-                    // video clip indicator
-                    if (_videoClipPaths[i] != null)
-                      const Icon(Icons.videocam,
-                          color: AppColors.primary, size: 16),
+                    const Icon(Icons.smart_toy_outlined,
+                        size: 14,
+                        color: AppColors.textSecondary),
                   ],
                 ),
               );
@@ -995,7 +1067,6 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
               maxLines: 2,
               decoration: InputDecoration(
                 labelText: 'Notes (optional)',
-                hintText: 'e.g. infant was sleepy',
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
@@ -1037,11 +1108,8 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                           color: Colors.white,
                         ),
                       )
-                    : Text(
-                        l10n.submitBoa,
-                        style:
-                            const TextStyle(fontSize: 15),
-                      ),
+                    : Text(l10n.submitBoa,
+                        style: const TextStyle(fontSize: 15)),
               ),
             ),
 
