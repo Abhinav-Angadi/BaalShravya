@@ -20,6 +20,7 @@ import 'features/screening/presentation/session_dashboard_screen.dart';
 import 'features/questionnaire/presentation/questionnaire_screen.dart';
 import 'features/boa/presentation/boa_screen.dart';
 import 'features/screening/presentation/report_screen.dart';
+import 'features/awareness/presentation/awareness_screen.dart';
 
 class BaalShravyaApp extends ConsumerWidget {
   const BaalShravyaApp({super.key});
@@ -135,7 +136,10 @@ class BaalShravyaApp extends ConsumerWidget {
               sessionId: state.pathParameters['sessionId']!,
             ),
           ),
-
+          GoRoute(
+            path: AppRoutes.awareness,
+            builder: (context, state) => const AwarenessScreen(),
+          ),
         ],
       ),
     );

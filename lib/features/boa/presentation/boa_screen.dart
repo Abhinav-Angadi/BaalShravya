@@ -135,13 +135,13 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
     });
 
     // start processing camera frames for motion
-    _cameraController?.startImageStream((frame) {
-      if (_step != 'playing') return;
-      final result = _motionDetector.processFrame(frame);
-      if (result != null && mounted) {
-        setState(() => _liveMotionResult = result);
-      }
-    });
+ _cameraController?.startImageStream((frame) async {
+  if (_step != 'playing') return;
+  final result = await _motionDetector.processFrame(frame);
+  if (result != null && mounted) {
+    setState(() => _liveMotionResult = result);
+  }
+});
 
     // play the tone
     final stimulus = _stimulusSequence[_currentIndex];
@@ -318,6 +318,7 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
     _audioPlayer.dispose();
     _cameraController?.stopImageStream().catchError((_) {});
     _cameraController?.dispose();
+    _motionDetector.dispose(); // releases ML Kit face detector
     super.dispose();
   }
 
@@ -399,39 +400,84 @@ class _BoaScreenState extends ConsumerState<BoaScreen>
                   Positioned(
                     top: 16,
                     right: 16,
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 5),
-                      decoration: BoxDecoration(
-                        color: _liveMotionResult!.motionDetected
-                            ? Colors.green.withOpacity(0.85)
-                            : Colors.red.withOpacity(0.85),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _liveMotionResult!.motionDetected
-                                ? Icons.directions_run
-                                : Icons.accessibility_new,
-                            color: Colors.white,
-                            size: 14,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        // face detection status
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
                           ),
-                          const SizedBox(width: 4),
-                          Text(
-                            _liveMotionResult!.motionDetected
-                                ? 'Motion'
-                                : 'Still',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                            ),
+                          decoration: BoxDecoration(
+                            color: _liveMotionResult!.faceFound
+                                ? Colors.blue.withOpacity(0.85)
+                                : Colors.orange.withOpacity(0.85),
+                            borderRadius: BorderRadius.circular(12),
                           ),
-                        ],
-                      ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _liveMotionResult!.faceFound
+                                    ? Icons.face
+                                    : Icons.face_retouching_off,
+                                color: Colors.white,
+                                size: 12,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                _liveMotionResult!.faceFound
+                                    ? 'Face detected'
+                                    : 'No face',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        // motion status
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _liveMotionResult!.motionDetected
+                                ? Colors.green.withOpacity(0.85)
+                                : Colors.red.withOpacity(0.85),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _liveMotionResult!.motionDetected
+                                    ? Icons.directions_run
+                                    : Icons.accessibility_new,
+                                color: Colors.white,
+                                size: 12,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                _liveMotionResult!.motionDetected
+                                    ? 'Motion'
+                                    : 'Still',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
                   ),
 

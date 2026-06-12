@@ -55,6 +55,9 @@ dependencies:
   # file handling
   path_provider: ^2.1.4
 
+  # animations
+  lottie: ^3.1.2
+
   # share files
   share_plus: ^10.0.0
   cross_file: ^0.3.2       # for XFile, used in sharing PDFs
@@ -66,6 +69,7 @@ dependencies:
   camera: ^0.11.0+2          # camera feed + video recording
   just_audio: ^0.9.40   
   image: ^4.1.7    # pixel-level image processing     # alternative audio — better for generated tones
+  google_mlkit_face_detection: ^0.11.0
 
 dev_dependencies:
   flutter_test:
@@ -79,3 +83,5 @@ dev_dependencies:
 flutter:
   generate: true               # tells Flutter to generate localization code
   uses-material-design: true
+  assets:
+    - assets/lottie/             # for Lottie animation files
